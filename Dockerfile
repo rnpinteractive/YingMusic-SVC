@@ -44,10 +44,23 @@ RUN mkdir -p /app/checkpoints/hf_cache && \
                snapshot_download('GiantAILab/YingMusic-SVC', cache_dir='/app/checkpoints/hf_cache', allow_patterns=['*.pt','*.ckpt','*.yml','*.yaml','*.json'])" \
     || echo "[WARN] HF pre-download failed (will retry at runtime)"
 
+# Motor 'mk' (voz gerada inteira com referencia longa): deps do separador SEM mexer no torch
+# (hyper-connections puxa torch novo se instalar com deps — 25/dez quebrou o torchaudio no lab)
+RUN pip install --no-deps hyper-connections==0.4.11 torch-einops-utils==0.2.11 omegaconf==2.3.0 antlr4-python3-runtime==4.9.3 \
+    && pip install matplotlib==3.9.2 \
+    && python -c "import torch, torchaudio; print('torch', torch.__version__, torchaudio.__version__)"
+
+# Tocador final que recebe a nota (pesos da openvpi, CC BY-NC-SA 4.0 — so para teste interno)
+RUN mkdir -p /app/nsf && cd /app/nsf \
+    && curl -fsSL -o pc.zip https://github.com/openvpi/vocoders/releases/download/pc-nsf-hifigan-44.1k-hop512-128bin-2025.02/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.zip \
+    && python -c "import zipfile; zipfile.ZipFile('pc.zip').extractall('.')" && rm pc.zip && ls /app/nsf/*/model.ckpt
+
+COPY mk /app/mk
+
 # Copy our RunPod handler last
 COPY runpod_handler.py /app/handler.py
 COPY runpod_r2_storage.py /app/r2_storage.py
 
 WORKDIR /app
 CMD ["python", "-u", "handler.py"]
-# Build trigger: 2026-05-11T22:21:36Z
+# Build trigger: 2026-12-25 motor mk

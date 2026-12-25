@@ -33,7 +33,89 @@ os.chdir("/app/YingMusic-SVC")
 
 from r2_storage import download, upload  # noqa: E402
 
-_BUILD_TAG = "ysvc-v1"
+_BUILD_TAG = "ysvc-mk1"
+_MOTOR = None
+
+
+def _motor():
+    """Carrega o motor uma vez por worker (base em portugues + tocador com nota)."""
+    global _MOTOR
+    if _MOTOR is None:
+        sys.path.insert(0, "/app/mk")
+        import motor as M
+        _MOTOR = M.Motor(steps=50, cfg=1.2, pre_s=30.0)
+    return _MOTOR
+
+
+def _le(path, sr=44100, mono=True):
+    import librosa
+    return librosa.load(path, sr=sr, mono=mono)[0]
+
+
+def handler_mk(job):
+    """Versao 'mk': separa a musica, gera a voz inteira com a referencia da pessoa, nivela e remonta com a banda."""
+    import numpy as np
+    import soundfile as sf
+    sys.path.insert(0, "/app/mk")
+    import motor as M
+    t0 = time.time()
+    ji = job["input"]
+    job_id = ji["job_id"]
+    workdir = f"/tmp/{job_id}"
+    os.makedirs(workdir, exist_ok=True)
+    try:
+        runpod.serverless.progress_update(job, {"percent": 3, "message": "Baixando áudios..."})
+        target_path, prompt_path = f"{workdir}/target_in", f"{workdir}/prompt_in"
+        download(ji["target_url"], target_path)
+        download(ji["prompt_url"], prompt_path)
+
+        runpod.serverless.progress_update(job, {"percent": 8, "message": "Separando a voz da música..."})
+        stems = M.separa(target_path, f"{workdir}/sep")
+        lead = _le(stems["vocals"])
+        ref = _le(prompt_path)
+
+        runpod.serverless.progress_update(job, {"percent": 20, "message": "Preparando a voz..."})
+        mot = _motor()
+
+        def prog(k, n):
+            runpod.serverless.progress_update(job, {"percent": 20 + int(70 * k / max(n, 1)), "message": f"Cantando com a sua voz ({k}/{n})..."})
+
+        voz = mot.converte(lead, [ref], progresso=prog)
+        rv = lambda x: float(np.sqrt(np.mean(x[np.abs(x) > 1e-3] ** 2))) if np.any(np.abs(x) > 1e-3) else 1e-9
+        voz = voz * (rv(lead) / max(rv(voz), 1e-9))
+
+        banda = None
+        for k in ("instrumental", "backing_vocal"):
+            if k in stems:
+                b = _le(stems[k], mono=False)
+                b = np.stack([b, b]) if b.ndim == 1 else b[:2]
+                banda = b if banda is None else banda[:, : min(banda.shape[1], b.shape[1])] + b[:, : min(banda.shape[1], b.shape[1])]
+        n = len(voz) if banda is None else min(len(voz), banda.shape[1])
+        mix = np.stack([voz[:n], voz[:n]]) + (0 if banda is None else banda[:, :n])
+        pk = float(np.abs(mix).max())
+        g = 0.98 / pk if pk > 0.98 else 1.0
+        mix, voz = mix * g, voz * g
+
+        runpod.serverless.progress_update(job, {"percent": 92, "message": "Enviando resultado..."})
+        sf.write(f"{workdir}/voz.wav", voz.astype(np.float32), 44100)
+        sf.write(f"{workdir}/mix.wav", mix.T.astype(np.float32), 44100)
+        for nome in ("voz", "mix"):
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f"{workdir}/{nome}.wav", "-b:a", "320k", "-codec:a", "libmp3lame", f"{workdir}/{nome}.mp3"], check=True)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f"{workdir}/{nome}.wav", f"{workdir}/{nome}.flac"], check=True)
+        urls = {
+            "converted": upload(f"{workdir}/mix.mp3", f"outputs/{job_id}/converted.mp3", "audio/mpeg"),
+            "converted_lossless": upload(f"{workdir}/mix.flac", f"outputs/{job_id}/converted.flac", "audio/flac"),
+            "voice": upload(f"{workdir}/voz.mp3", f"outputs/{job_id}/voice.mp3", "audio/mpeg"),
+            "voice_lossless": upload(f"{workdir}/voz.flac", f"outputs/{job_id}/voice.flac", "audio/flac"),
+        }
+        elapsed = time.time() - t0
+        print(f"[Handler mk] Done in {elapsed:.1f}s")
+        return {"status": "completed", "urls": urls, "elapsed_s": round(elapsed, 1), "_build": _BUILD_TAG}
+    except Exception as e:
+        traceback.print_exc()
+        return {"status": "failed", "error": str(e), "error_traceback": traceback.format_exc()[-2000:], "_build": _BUILD_TAG}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _run_inference(
@@ -197,7 +279,9 @@ def _type_handler(job):
     job_type = job["input"].get("type", "svc2")
     if job_type == "version":
         return {"build": _BUILD_TAG, "service": "yingmusic-svc", "status": "ok"}
-    return handler(job)
+    if job["input"].get("engine", "mk") == "original":
+        return handler(job)
+    return handler_mk(job)
 
 
 runpod.serverless.start({"handler": _type_handler})
